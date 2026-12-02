@@ -50,6 +50,19 @@ public static class MqttLogPublisher
         string text,
         out string? error,
         string level = "info")
+        => Publish(config, from, text, DateTime.UtcNow, out error, level);
+
+    /// <summary>
+    /// Variante à horodatage imposé : le log et le statut d'une même bascule
+    /// partagent ainsi le même <c>ts</c>.
+    /// </summary>
+    public static bool Publish(
+        MqttConfig config,
+        string from,
+        string text,
+        DateTime utcNow,
+        out string? error,
+        string level = "info")
     {
         var envelope = new
         {
@@ -57,7 +70,7 @@ public static class MqttLogPublisher
             id = Guid.NewGuid().ToString(),
             from,
             to = "*",
-            ts = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture),
+            ts = utcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture),
             type = "log",
             payload = new { level, text },
         };

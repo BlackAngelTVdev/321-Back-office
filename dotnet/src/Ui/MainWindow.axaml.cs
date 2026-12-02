@@ -37,6 +37,8 @@ public partial class MainWindow : Window
     private long? _mqttUnixTime;
     private DateTime _mqttReceivedUtc;
     private bool? _openState;
+    private string? _coopRegisteredId;
+    private DateTime _coopStatusSentUtc;
 
     public MainWindow()
         : this(null)
@@ -68,9 +70,9 @@ public partial class MainWindow : Window
         RefreshHoursEditor();
     }
 
-    /// <summary>Fichier affiché au démarrage : l'exemple livré (heure lue dans data/time.json).</summary>
+    /// <summary>Fichier affiché au démarrage : « DJ Dam's » (heure lue dans data/time.json).</summary>
     public static string DefaultDataFile()
-        => DataFile("exemple-business-externe.json");
+        => DataFile("business.json");
 
     /// <summary>Fichier des données personnelles (bouton « Mes données »).</summary>
     public static string OwnDataFile()
@@ -121,7 +123,10 @@ public partial class MainWindow : Window
         var file = _pendingFile;
         _pendingFile = null;
 
-        await OpenBusinessAsync(string.IsNullOrWhiteSpace(file) ? DefaultDataFile() : file);
+        if (await OpenBusinessAsync(string.IsNullOrWhiteSpace(file) ? DefaultDataFile() : file))
+        {
+            StartCoopRegistration();
+        }
     }
 
     protected override async void OnKeyDown(KeyEventArgs e)
@@ -388,28 +393,82 @@ public partial class MainWindow : Window
             return;
         }
 
-        PublishOpenState(isOpen);
+        PublishTransition(isOpen);
     }
 
-    private void PublishOpenState(bool isOpen)
+    /// <summary>
+    /// Bascule ouverte / fermée : le log et le <c>setStatus</c> partent dans la même
+    /// tâche, avec le même horodatage. L'état annoncé est celui calculé par les
+    /// horaires, celui-là même qui affiche le badge et qui déclenche /logs.
+    /// </summary>
+    private void PublishTransition(bool isOpen)
     {
-        var config = MqttLogPublisher.ConfigFromEnvironment();
-        if (config is null || string.IsNullOrWhiteSpace(config.Topic))
+        var logConfig = MqttLogPublisher.ConfigFromEnvironment();
+        var coopConfig = MqttCoopClient.ConfigFromEnvironment();
+        var business = _business;
+        var baseDir = _baseDir;
+
+        var sendLog = logConfig is not null
+            && !string.IsNullOrWhiteSpace(logConfig.Topic);
+        var sendStatus = coopConfig is not null
+            && !string.IsNullOrWhiteSpace(coopConfig.Topic)
+            && _coopRegisteredId == business.Id;
+
+        if (!sendLog && !sendStatus)
         {
             return;
         }
 
-        var from = Validation.IsValidBusinessId(_business.Id) ? _business.Id : "321-backoffice";
+        var from = Validation.IsValidBusinessId(business.Id) ? business.Id : "321-backoffice";
         var text = isOpen ? "DJ Dam's est ouverte" : "DJ Dam's est fermée";
+        var timestamp = DateTime.UtcNow;
+
+        _coopStatusSentUtc = timestamp;
 
         _ = Task.Run(() =>
         {
-            MqttLogPublisher.Publish(config, from, text, out var error);
+            string? error = null;
+
+            if (sendLog)
+            {
+                MqttLogPublisher.Publish(logConfig!, from, text, timestamp, out error);
+            }
+
+            if (sendStatus)
+            {
+                error ??= SendCoopStatus(coopConfig!, business, baseDir, isOpen, timestamp);
+            }
+
             if (error is not null)
             {
-                Dispatcher.UIThread.Post(() => ShowStatus($"Log MQTT : {error}", 6000));
+                Dispatcher.UIThread.Post(() => ShowStatus($"MQTT : {error}", 6000));
             }
         });
+    }
+
+    /// <summary>
+    /// <c>setStatus</c> ; si SERV-Coop ne connaît plus la BP (service redémarré),
+    /// on la réenregistre puis on réannonce l'état. Renvoie le motif d'erreur éventuel.
+    /// </summary>
+    private static string? SendCoopStatus(
+        MqttConfig config,
+        BusinessProfile business,
+        string baseDir,
+        bool isOpen,
+        DateTime timestamp)
+    {
+        MqttCoopClient.SetStatus(config, business.Id, isOpen, timestamp, out var error);
+
+        if (error is not null && error.Contains("inconnue", StringComparison.OrdinalIgnoreCase))
+        {
+            MqttCoopClient.Register(config, business, baseDir, out var registerError, out _);
+            if (registerError is null)
+            {
+                MqttCoopClient.SetStatus(config, business.Id, isOpen, timestamp, out error);
+            }
+        }
+
+        return error;
     }
 
     /// <summary>Sept lignes « jour / ouverture / fermeture » dans la fiche du commerce.</summary>
@@ -556,6 +615,75 @@ public partial class MainWindow : Window
     private void OnMqttStatus(string message)
         => Dispatcher.UIThread.Post(() => ShowStatus(message, 6000));
 
+    /// <summary>
+    /// Enregistre la BP au démarrage auprès de SERV-Coop : commande <c>register</c> dans
+    /// une enveloppe UMDD (type <c>command</c>) contenant la BP et sa spécialité.
+    /// </summary>
+    private void StartCoopRegistration()
+    {
+        var config = MqttCoopClient.ConfigFromEnvironment();
+        if (config is null || string.IsNullOrWhiteSpace(config.Topic))
+        {
+            return;
+        }
+
+        var business = _business;
+        var baseDir = _baseDir;
+        var isOpen = _openState ?? false;
+
+        _coopRegisteredId = business.Id;
+        _coopStatusSentUtc = DateTime.UtcNow;
+
+        _ = Task.Run(() =>
+        {
+            MqttCoopClient.Register(config, business, baseDir, out var error, out var warning);
+
+            if (error is null)
+            {
+                // register ne change pas l'état : setStatus l'annonce à la coopérative.
+                MqttCoopClient.SetStatus(config, business.Id, isOpen, out error);
+            }
+
+            var note = warning is null ? string.Empty : $" ({warning})";
+            var message = error is null
+                ? $"SERV-Coop : {business.Id} enregistré{note} sur {config.Topic}."
+                : $"SERV-Coop : {error}";
+
+            Dispatcher.UIThread.Post(() => ShowStatus(message, 8000));
+        });
+    }
+
+    /// <summary>Annonce l'état ouvert / fermé de la BP à SERV-Coop (commande setStatus).</summary>
+    private void PublishCoopStatus(bool isOpen)
+    {
+        var config = MqttCoopClient.ConfigFromEnvironment();
+        if (config is null || string.IsNullOrWhiteSpace(config.Topic))
+        {
+            return;
+        }
+
+        var business = _business;
+        var baseDir = _baseDir;
+
+        // Seule une BP déjà enregistrée peut annoncer son état.
+        if (_coopRegisteredId != business.Id)
+        {
+            return;
+        }
+
+        var timestamp = DateTime.UtcNow;
+        _coopStatusSentUtc = timestamp;
+
+        _ = Task.Run(() =>
+        {
+            var error = SendCoopStatus(config, business, baseDir, isOpen, timestamp);
+            if (error is not null)
+            {
+                Dispatcher.UIThread.Post(() => ShowStatus($"SERV-Coop : {error}", 6000));
+            }
+        });
+    }
+
     /// <summary>Programme le prochain rafraîchissement sur la seconde pleine suivante.</summary>
     private void ScheduleClockTick()
     {
@@ -572,6 +700,14 @@ public partial class MainWindow : Window
         _clockTimer.Stop();
         RefreshTimeLabel();
         ScheduleClockTick();
+
+        // Réémet l'état toutes les ~55 s : une bascule manquée (app suspendue) ou un
+        // redémarrage de SERV-Coop laisserait sinon la coopérative sur un état faux.
+        if (_openState is bool isOpen
+            && DateTime.UtcNow - _coopStatusSentUtc >= TimeSpan.FromSeconds(55))
+        {
+            PublishCoopStatus(isOpen);
+        }
     }
 
     private void ApplySpecial()
@@ -828,6 +964,9 @@ public partial class MainWindow : Window
         _baseDir = BusinessStore.DirectoryOf(path);
         UpdateWindowTitle();
         ShowStatus($"Enregistré : {path}", 6000);
+
+        // register est idempotent : renvoyer la BP met à jour ses données à la coopérative.
+        StartCoopRegistration();
         return true;
     }
 

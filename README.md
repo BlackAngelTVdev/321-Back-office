@@ -26,7 +26,7 @@ Sous Linux, Avalonia a besoin des bibliothèques natives habituelles (`libx11`, 
 ## Lancer
 
 ```bash
-./run.sh                          # exemple par défaut (data/exemple-business-externe.json)
+./run.sh                          # business par défaut (data/business.json)
 ./run.sh chemin/business.json     # un autre business
 ./run.sh --no-build               # relance l'interface sans recompiler
 ```
@@ -48,7 +48,7 @@ dotnet dotnet/build/BackOffice.dll [business.json]
 
 | Commande | Effet |
 | ------------------------------------ | --------------------------------------------------- |
-| `BackOffice` | interface avec l'exemple par défaut (`data/exemple-business-externe.json`) |
+| `BackOffice` | interface avec le business par défaut (`data/business.json`) |
 | `BackOffice chemin/business.json` | interface avec un autre business |
 | `BackOffice --dump fichier.json` | valide et affiche le JSON normalisé (code 1 si invalide) |
 | `BackOffice --publish fichier.json` | publie le business sur le broker MQTT configuré |
@@ -177,18 +177,18 @@ Le business porte ses horaires, éditables directement dans la fiche du commerce
 
 - **Afficher son business** : logo 16:9, nom, ID, produit phare (image carrée, nom, prix), liste des produits, horaires d'ouverture et l'heure lue dans `data/time.json`.
 - **Éditer** : nom, ID, logo, produit phare, ajout / modification / suppression de produits.
-- **Enregistrer** (`Ctrl+S`) dans le fichier ouvert, puis **relire au démarrage** (l'exemple `data/exemple-business-externe.json` est chargé par défaut).
+- **Enregistrer** (`Ctrl+S`) dans le fichier ouvert, puis **relire au démarrage** (le business `data/business.json` est chargé par défaut).
 - **Afficher un autre BP** : bouton *Ouvrir un business…* ou argument en ligne de commande. Un exemple est fourni : `data/exemple-business-externe.json` (COM-0042, « Le Mille-Miettes »).
 - **Exporter en un fichier** : les images sont intégrées en base64, ce qui donne **un seul `.json`** à envoyer par Discord.
 - **Publier en MQTT** : bouton *Publier (MQTT)* ou mode CLI.
 - **Journaliser ouvert / fermé** : chaque transition publie un log UMDD sur le topic des logs.
 - Validation systématique : ID hors format, ID produit en double, produit phare inexistant, prix négatif, images manquantes (avertissement, pas blocage).
 
-Au démarrage, l'interface charge `data/exemple-business-externe.json` : **COM-0042 « Le Mille-Miettes »**, produit phare **PROD-0104 « Tarte aux myrtilles »**, l'heure venant de `data/time.json`. Le bouton *Mes données* ouvre `data/business.json` : **COM-0112 « DJ Dam's »**, produit phare **PROD-1109 « eclair au chocolat »**.
+Au démarrage, l'interface charge `data/business.json` : **COM-0112 « DJ Dam's »**, produit phare **PROD-1109 « eclair au chocolat »**, l'heure venant de `data/time.json`. Le bouton *Mes données* rouvre ce même fichier ; un autre BP s'ouvre avec *Ouvrir un business…*, par exemple `data/exemple-business-externe.json` (**COM-0042 « Le Mille-Miettes »**, produit phare **PROD-0104 « Tarte aux myrtilles »**).
 
 ## Persistance
 
-- Fichier affiché au démarrage : `data/exemple-business-externe.json`, retrouvé en remontant depuis le binaire jusqu'à la racine du dépôt.
+- Fichier affiché au démarrage : `data/business.json`, retrouvé en remontant depuis le binaire jusqu'à la racine du dépôt.
 - Bouton *Mes données* : `data/business.json`.
 - Surcharge : variable `BACKOFFICE_DATA_FILE=/chemin/vers/business.json` (utilisée au démarrage et par *Mes données*).
 - Heure : `data/time.json`, relu chaque minute et jamais réécrit ; surcharge `BACKOFFICE_TIME_FILE=/chemin/vers/time.json`.
@@ -214,6 +214,7 @@ Le back-office publie le business sérialisé (JSON compact) sur un topic, en MQ
 | `BACKOFFICE_MQTT_USERNAME` / `BACKOFFICE_MQTT_PASSWORD` | `ict` / `…` | identifiants du broker |
 | `BACKOFFICE_MQTT_TIME_TOPIC` | `umddcmid3b/dg/time` | topic d'heure, abonnement automatique |
 | `BACKOFFICE_MQTT_LOG_TOPIC` | `umddcmid3b/log` | topic des logs ouvert/fermé (défaut : `umddcmid3b/log`) |
+| `BACKOFFICE_MQTT_COOP_TOPIC` | `umddcmid3b/coop` | topic SERV-Coop (commande `register` au démarrage) |
 | `BACKOFFICE_MQTT_CLIENT_ID` | `backoffice-dj-dams` | optionnel |
 
 ### Fichier `.env`
@@ -269,6 +270,66 @@ archivée par SERV-Log :
   publié, seules les transitions le sont (pas de doublon à chaque démarrage).
 - La publication se fait en arrière-plan pour ne pas bloquer l'interface ; une erreur
   est signalée dans la barre d'état.
+
+### Enregistrement SERV-Coop
+
+Au démarrage, une fois le business chargé, l'application envoie la commande `register`
+à **SERV-Coop** sur `BACKOFFICE_MQTT_COOP_TOPIC` (défaut `umddcmid3b/coop`) : une
+enveloppe UMDD de `type: "command"` dont le payload contient la BP et sa spécialité.
+Elle la renvoie **après chaque enregistrement** (`Ctrl+S` ou export) : `register` étant
+idempotent, la coopérative reçoit ainsi la version à jour du nom, du logo et de la spécialité.
+
+```json
+{
+    "v": 1,
+    "id": "3f6c2a9e-8b41-4d7a-9c5e-1a2b3c4d5e6f",
+    "from": "COM-0042",
+    "to": "SERV-coop",
+    "ts": "2026-12-02T10:00:00Z",
+    "type": "command",
+    "payload": {
+        "command": "register",
+        "status": "pending",
+        "args": {
+            "bp": {
+                "Id": "COM-0042",
+                "Name": "Le Mille-Miettes",
+                "Logo": "data:image/png;base64,iVBORw0KGgo…",
+                "PublicKey": "-----BEGIN PUBLIC KEY-----\nMIIB…\n-----END PUBLIC KEY-----",
+                "Special": {
+                    "Id": "PROD-0104",
+                    "Name": "Tarte aux myrtilles",
+                    "Picture": "data:image/png;base64,iVBORw0KGgo…",
+                    "Price": 650
+                }
+            }
+        }
+    }
+}
+```
+
+- Les images `Logo` et `Picture` sont **toujours embarquées** en data URI base64, le prix
+  `Price` est en **centimes** : SERV-Coop reçoit une BP autonome, conforme au schéma `bp`.
+- Une image introuvable est remplacée par un PNG neutre (`data:image/png;base64,…`, fond
+  `#1B212B`) et signalée dans la barre d'état : l'envoi n'est pas bloqué, la BP reste
+  conforme au contrat `image`.
+- Une image trop volumineuse (> 300 000 caractères base64) est réduite en PNG avant
+  l'envoi : un message trop long est refusé par le broker et la BP n'arriverait jamais.
+- L'application attend `registerReply` / `setStatusReply` et affiche dans la barre d'état
+  le motif d'un refus, au lieu de supposer que l'envoi a réussi.
+- Après `register`, `setStatus` annonce `open` ou `closed` : au démarrage, à chaque
+  transition du badge, et réémis environ toutes les 55 s pour corriger une bascule
+  manquée pendant une mise en veille.
+- Si SERV-Coop répond « BP inconnue » (service redémarré), la BP est **réenregistrée**
+  automatiquement puis son état réannoncé : l'affichage revient sans redémarrer l'app.
+- La clé publique vient de `BACKOFFICE_BP_PUBLIC_KEY` (PEM, les `\n` littéraux sont
+  acceptés) ou de `BACKOFFICE_BP_PUBLIC_KEY_FILE` (défaut `data/bp-public-key.pem`).
+- Si aucune clé n'existe, une paire **RSA 2048** est créée une seule fois :
+  `data/bp-public-key.pem` et `data/bp-private-key.pem` (ignorés par Git).
+- Comme `register` est idempotent, le renvoyer à chaque démarrage met à jour la BP sans
+  changer son état : elle reste **fermée** jusqu'au premier `setStatus`.
+- L'envoi est silencieux (barre d'état) et n'a lieu que si le broker est configuré ; une
+  BP invalide (ID, nom, spécialité, image ou clé) est refusée avant l'envoi, avec le motif.
 
 ## Référence commune des modèles (TODO d'équipe)
 

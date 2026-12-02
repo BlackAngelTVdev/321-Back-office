@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Avalonia;
+using SkiaSharp;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 
@@ -16,6 +17,13 @@ public static class ImageLoader
         [".bmp"] = "image/bmp",
         [".gif"] = "image/gif",
     };
+
+    /// <summary>
+    /// Data URI PNG neutre 480×270 (#1B212B), envoyé quand une image du business est
+    /// introuvable : le contrat UMDD <c>image</c> exige un data URI.
+    /// </summary>
+    public const string PlaceholderDataUri =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAeAAAAEOCAIAAADe+FMwAAAC7klEQVR42u3UMQ0AAAgEsffBxIx/f7ggDE2q4IZL9QDwUCQAMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwbAoAEMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwYwaAAMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwYwaAAMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwYwaAAMGsCgATBoAAwawKABMGgAgwbAoAEwaAAMGsCgATBoAAwawKABMGgAgwbAoAEwaACDBsCgATBoAAwawKABMGgAgwbAoAEwaAAMGgCDBjBoAAwawKABMGgAgwbAoAEMGgCDBsCgAQwaAIMGMGgADBoAgwYwaAAMGsCgATBoAAwawKABMGgAgwbAoAEwaACDBsCgAQwaAIMGMGgADBoAgwYwaAAMGsCgATBoAAwawKABMGgAgwbAoAEwaACDBsCgAQwaAIMGMGgADBrAoFUAMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwbAoAEMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwYwaAAMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwYwaAAMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBsCgATBoAIMGwKABDBoAgwYwaAAMGgCDBjBoAAwawKABMGgAgwbAoAEwaAAMGsCgATBoAAwawKABMGgAgwbAoAEwaACDBsCgATBoAAwawKABMGgAgwbAoAEMGgCDBsCgAQwaAIMGMGgADBoAgwYwaAAMGsCgATBoAAwawKABMGgAgwbAoAEMGgCDBsCgAQwaAIMGMGgADBoAgwYwaAAMGsCgATBoAAwawKABMGgAgwbAoAEMGgCDBsCgAQwaAIMGMGgADBrAoAEwaAAMGsCgATBoAIMGwKABMGgAgwbAoAEMGgCDBjBoCQAMGgCDBjBoAAwawKABMGgADBrAoAEwaACDBuDaAnQLu6bsd7p8AAAAAElFTkSuQmCC";
 
     public static bool IsDataUri(string? reference)
         => reference is not null && reference.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
@@ -104,6 +112,107 @@ public static class ImageLoader
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Taille base64 maximale d'une image embarquée dans un message MQTT : au-delà,
+    /// le broker peut refuser le message (la BP n'arrive alors jamais à SERV-Coop).
+    /// </summary>
+    public const int MaxEmbeddedLength = 300_000;
+
+    /// <summary>
+    /// Data URI du contrat UMDD <c>image</c> : l'image d'origine si elle est assez
+    /// petite, sinon une version réduite en PNG sous <see cref="MaxEmbeddedLength"/>.
+    /// </summary>
+    public static string? ToContractDataUri(
+        string? reference,
+        string baseDir,
+        int maxWidth,
+        int maxHeight)
+    {
+        var resolved = ResolveForRead(reference, baseDir);
+        if (resolved is null)
+        {
+            return null;
+        }
+
+        var direct = ToDataUri(resolved);
+        if (direct is not null && direct.Length <= MaxEmbeddedLength)
+        {
+            return direct;
+        }
+
+        return ResizeToDataUri(resolved, maxWidth, maxHeight);
+    }
+
+    private static string? ResizeToDataUri(string reference, int maxWidth, int maxHeight)
+    {
+        try
+        {
+            using var source = Decode(reference);
+            if (source is null || source.Width == 0 || source.Height == 0)
+            {
+                return null;
+            }
+
+            var scale = Math.Min((double)maxWidth / source.Width, (double)maxHeight / source.Height);
+            if (scale > 1)
+            {
+                scale = 1;
+            }
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var width = Math.Max(1, (int)Math.Round(source.Width * scale));
+                var height = Math.Max(1, (int)Math.Round(source.Height * scale));
+
+                using var resized = source.Resize(
+                    new SKImageInfo(width, height), SKFilterQuality.Medium);
+                if (resized is null)
+                {
+                    return null;
+                }
+
+                using var image = SKImage.FromBitmap(resized);
+                using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+                if (data is null)
+                {
+                    return null;
+                }
+
+                var uri = $"data:image/png;base64,{Convert.ToBase64String(data.ToArray())}";
+                if (uri.Length <= MaxEmbeddedLength)
+                {
+                    return uri;
+                }
+
+                scale /= 2;
+            }
+
+            return null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static SKBitmap? Decode(string reference)
+    {
+        if (IsDataUri(reference))
+        {
+            var comma = reference.IndexOf(',');
+            if (comma < 0)
+            {
+                return null;
+            }
+
+            var bytes = Convert.FromBase64String(reference[(comma + 1)..]);
+            using var memory = new MemoryStream(bytes);
+            return SKBitmap.Decode(memory);
+        }
+
+        return File.Exists(reference) ? SKBitmap.Decode(reference) : null;
     }
 
     /// <summary>Convertit un fichier image en data URI base64 (null si illisible).</summary>

@@ -42,6 +42,9 @@ ScaffoldingReadMe.txt
 # Freebuff
 .freebuff/
 
+# Clés de la BP (générées au premier enregistrement SERV-Coop)
+data/bp-*.pem
+
 # Build CMake
 build/
 out/
