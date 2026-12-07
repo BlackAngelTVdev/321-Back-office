@@ -112,20 +112,22 @@ public static class TimeStore
     /// d'enveloppe UMDD (<c>doc/contracts/envelope.schema.json</c>) :
     /// <code>
     /// {
-    ///   "v": 1,
+    ///   "v": 2,
     ///   "id": "3f6c2a9e-8b41-4d7a-9c5e-1a2b3c4d5e6f",
     ///   "from": "SERV-time",
     ///   "to": "*",
     ///   "ts": "2026-11-09T09:56:09Z",
     ///   "type": "time",
-    ///   "payload": { "timestamp": 1794218169 }
+    ///   "payload": { "timestamp": 1794218169 },
+    ///   "sig": "…"
     /// }
     /// </code>
     /// L'heure retenue est <c>payload.timestamp</c> (secondes Unix) ; <c>ts</c> n'est que
     /// l'horodatage d'émission de l'enveloppe et n'est pas utilisé comme heure.
-    /// Sont refusés : <c>v</c> absent ou différent de 1, <c>type</c> différent de
-    /// <c>time</c> (par exemple une enveloppe de log), <c>payload.timestamp</c> absent,
-    /// et les anciens messages plats <c>{ "UnixTimeStamp": … }</c>.
+    /// La signature est vérifiée en amont (voir <c>MqttTimeSubscriber</c>) : ici on
+    /// n'accepte que <c>v</c> 1 ou 2, <c>type</c> = <c>time</c> et un
+    /// <c>payload.timestamp</c> présent ; une enveloppe de log, une autre version et
+    /// les anciens messages plats <c>{ "UnixTimeStamp": … }</c> sont refusés.
     /// null si le message n'est pas une enveloppe de temps valide.
     /// </summary>
     public static long? ParseSample(string json)
@@ -161,7 +163,7 @@ public static class TimeStore
         if (!root.TryGetProperty("v", out var version)
             || version.ValueKind != JsonValueKind.Number
             || !version.TryGetInt32(out var contractVersion)
-            || contractVersion != 1)
+            || contractVersion is not (1 or 2))
         {
             return null;
         }

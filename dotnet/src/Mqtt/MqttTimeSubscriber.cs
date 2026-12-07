@@ -6,13 +6,16 @@ namespace BackOffice.Mqtt;
 
 /// <summary>
 /// Abonnement MQTT 3.1.1 (QoS 0) à un topic d'heure, par exemple
-/// <c>umddcmid3b/time</c>. Chaque message suit le contrat d'enveloppe UMDD :
-/// <c>{ "v": 1, "from": "SERV-time", "type": "time",
-/// "payload": { "timestamp": 1794218169 }, … }</c>.
-/// <see cref="TimeStore.ParseSample"/> ne retient que <c>payload.timestamp</c>
+/// <c>umddcmid3b/time</c>. Chaque message suit le contrat d'enveloppe UMDD v2 signée :
+/// <c>{ "v": 2, "from": "SERV-time", "type": "time",
+/// "payload": { "timestamp": 1794218169 }, …, "sig": "…" }</c>.
+/// <paramref name="accept"/> reçoit chaque message brut et doit confirmer la signature
+/// avant tout traitement (voir <see cref="Envelope.TryVerify"/>) : un message refusé
+/// n'est jamais transmis à <c>onTime</c>, conformément au contrat.
+/// <see cref="TimeStore.ParseSample"/> ne retient ensuite que <c>payload.timestamp</c>
 /// (l'heure de <c>ts</c> n'est que l'émission de l'enveloppe) et ignore les enveloppes
 /// d'un autre type (log) comme les anciens messages plats.
-/// L'heure est ensuite transmise via <c>onTime</c> en secondes Unix.
+/// L'heure est transmise via <c>onTime</c> en secondes Unix.
 /// Reconnexion automatique tant que l'abonnement est actif.
 /// </summary>
 public sealed class MqttTimeSubscriber : IDisposable
@@ -20,17 +23,23 @@ public sealed class MqttTimeSubscriber : IDisposable
     private readonly MqttConfig _config;
     private readonly Action<long> _onTime;
     private readonly Action<string>? _onStatus;
+    private readonly Func<string, bool>? _accept;
     private readonly object _gate = new();
 
     private Thread? _thread;
     private TcpClient? _client;
     private volatile bool _stopping;
 
-    public MqttTimeSubscriber(MqttConfig config, Action<long> onTime, Action<string>? onStatus = null)
+    public MqttTimeSubscriber(
+        MqttConfig config,
+        Action<long> onTime,
+        Action<string>? onStatus = null,
+        Func<string, bool>? accept = null)
     {
         _config = config;
         _onTime = onTime;
         _onStatus = onStatus;
+        _accept = accept;
     }
 
     /// <summary>Configuration du topic d'heure (BACKOFFICE_MQTT_TIME_TOPIC) ; null si le broker n'est pas défini.</summary>
@@ -178,6 +187,14 @@ public sealed class MqttTimeSubscriber : IDisposable
                     }
 
                     var payload = Encoding.UTF8.GetString(publish.Value.Payload);
+
+                    // Contrat : une enveloppe dont la signature n'a pas pu être validée
+                    // n'est pas traitée du tout.
+                    if (_accept is not null && !_accept(payload))
+                    {
+                        continue;
+                    }
+
                     var unixTimeStamp = TimeStore.ParseSample(payload);
                     if (unixTimeStamp is long value)
                     {

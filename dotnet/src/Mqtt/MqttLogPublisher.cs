@@ -1,21 +1,23 @@
-using System.Text.Json;
-
 namespace BackOffice.Mqtt;
 
 /// <summary>
-/// Publication d'un log MQTT au contrat d'enveloppe UMDD
-/// (<c>doc/contracts/envelope.schema.json</c> et <c>doc/contracts/log.schema.json</c>) :
+/// Publication d'un log MQTT au contrat d'enveloppe UMDD v2 signée
+/// (<c>envelope.schema.json</c> et <c>log.schema.json</c>) :
 /// <code>
 /// {
-///   "v": 1,
+///   "v": 2,
 ///   "id": "…",
 ///   "from": "COM-0112",
 ///   "to": "*",
 ///   "ts": "2026-11-23T09:14:02Z",
 ///   "type": "log",
-///   "payload": { "level": "info", "text": "ma boutique est ouverte" }
+///   "payload": { "level": "info", "text": "ma boutique est ouverte" },
+///   "sig": "…"
 /// }
 /// </code>
+/// La signature RSA SHA-256 couvre la forme canonique de l'enveloppe
+/// (voir <see cref="Envelope"/>). Sans clé privée, le log n'est pas envoyé :
+/// un log non signé serait de toute façon marqué « uncertified origin ».
 /// </summary>
 public static class MqttLogPublisher
 {
@@ -43,14 +45,15 @@ public static class MqttLogPublisher
         return config;
     }
 
-    /// <summary>Publie un log d'information dans une enveloppe UMDD valide.</summary>
+    /// <summary>Publie un log d'information signé dans une enveloppe UMDD v2 valide.</summary>
     public static bool Publish(
         MqttConfig config,
         string from,
         string text,
+        string baseDir,
         out string? error,
         string level = "info")
-        => Publish(config, from, text, DateTime.UtcNow, out error, level);
+        => Publish(config, from, text, baseDir, DateTime.UtcNow, out error, level);
 
     /// <summary>
     /// Variante à horodatage imposé : le log et le statut d'une même bascule
@@ -60,22 +63,35 @@ public static class MqttLogPublisher
         MqttConfig config,
         string from,
         string text,
+        string baseDir,
         DateTime utcNow,
         out string? error,
         string level = "info")
     {
-        var envelope = new
-        {
-            v = 1,
-            id = Guid.NewGuid().ToString(),
-            from,
-            to = "*",
-            ts = utcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture),
-            type = "log",
-            payload = new { level, text },
-        };
+        error = null;
 
-        var payload = JsonSerializer.SerializeToUtf8Bytes(envelope);
-        return MqttPublisher.Publish(config, payload, out error);
+        var keys = Io.BpKey.LoadOrCreate(baseDir, out var keyError);
+        if (keys is null)
+        {
+            error = keyError ?? "Clés de la BP indisponibles : log non signé, non envoyé.";
+            return false;
+        }
+
+        if (!Envelope.TrySign(
+                keys.PrivatePem,
+                Guid.NewGuid().ToString(),
+                from,
+                "*",
+                Envelope.Timestamp(utcNow),
+                "log",
+                new { level, text },
+                out var envelope,
+                out var signError))
+        {
+            error = $"signature impossible : {signError}";
+            return false;
+        }
+
+        return MqttPublisher.Publish(config, envelope, out error);
     }
 }

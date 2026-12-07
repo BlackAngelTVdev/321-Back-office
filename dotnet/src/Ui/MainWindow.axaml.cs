@@ -39,6 +39,9 @@ public partial class MainWindow : Window
     private bool? _openState;
     private string? _coopRegisteredId;
     private DateTime _coopStatusSentUtc;
+    private volatile CoopDirectory _directory = CoopDirectory.Empty;
+    private string? _lastRejection;
+    private DateTime _lastRejectionUtc;
 
     public MainWindow()
         : this(null)
@@ -48,6 +51,10 @@ public partial class MainWindow : Window
     public MainWindow(string? initialFile)
     {
         _pendingFile = initialFile;
+
+        // Annuaire mémorisé : permet de vérifier les messages reçus même si la
+        // coopérative est injoignable au démarrage.
+        _directory = CoopDirectory.Load(DataDirectory());
 
         InitializeComponent();
         WireEvents();
@@ -97,6 +104,18 @@ public partial class MainWindow : Window
         }
 
         return Path.Combine(AppContext.BaseDirectory, "data", fileName);
+    }
+
+    private static string DataDirectory()
+    {
+        try
+        {
+            return BusinessStore.DirectoryOf(DefaultDataFile());
+        }
+        catch (Exception)
+        {
+            return Directory.GetCurrentDirectory();
+        }
     }
 
     private static string? FindDataFile(string startDirectory, string fileName)
@@ -431,7 +450,7 @@ public partial class MainWindow : Window
 
             if (sendLog)
             {
-                MqttLogPublisher.Publish(logConfig!, from, text, timestamp, out error);
+                MqttLogPublisher.Publish(logConfig!, from, text, baseDir, timestamp, out error);
             }
 
             if (sendStatus)
@@ -457,14 +476,14 @@ public partial class MainWindow : Window
         bool isOpen,
         DateTime timestamp)
     {
-        MqttCoopClient.SetStatus(config, business.Id, isOpen, timestamp, out var error);
+        MqttCoopClient.SetStatus(config, business.Id, isOpen, baseDir, timestamp, out var error);
 
         if (error is not null && error.Contains("inconnue", StringComparison.OrdinalIgnoreCase))
         {
             MqttCoopClient.Register(config, business, baseDir, out var registerError, out _);
             if (registerError is null)
             {
-                MqttCoopClient.SetStatus(config, business.Id, isOpen, timestamp, out error);
+                MqttCoopClient.SetStatus(config, business.Id, isOpen, baseDir, timestamp, out error);
             }
         }
 
@@ -595,8 +614,37 @@ public partial class MainWindow : Window
             return;
         }
 
-        _timeSubscriber = new MqttTimeSubscriber(config, OnMqttTime, OnMqttStatus);
+        _timeSubscriber = new MqttTimeSubscriber(config, OnMqttTime, OnMqttStatus, AcceptIncoming);
         _timeSubscriber.Start();
+    }
+
+    /// <summary>
+    /// N'accepte un message que si son émetteur figure dans l'annuaire de la
+    /// coopérative et que la signature de l'enveloppe est valide (contrat v2).
+    /// </summary>
+    private bool AcceptIncoming(string json)
+    {
+        if (Envelope.TryVerify(json, _directory.PublicKeyOf, out _, out var reason))
+        {
+            return true;
+        }
+
+        ReportRejected(reason);
+        return false;
+    }
+
+    /// <summary>Un seul message par motif et par 30 s : un flux refusé ne noie pas la barre d'état.</summary>
+    private void ReportRejected(string reason)
+    {
+        var message = $"MQTT : message ignoré — {reason}.";
+        if (message == _lastRejection && DateTime.UtcNow - _lastRejectionUtc < TimeSpan.FromSeconds(30))
+        {
+            return;
+        }
+
+        _lastRejection = message;
+        _lastRejectionUtc = DateTime.UtcNow;
+        Dispatcher.UIThread.Post(() => ShowStatus(message, 8000));
     }
 
     private void OnMqttTime(long unixTimeStamp)
@@ -636,18 +684,45 @@ public partial class MainWindow : Window
 
         _ = Task.Run(() =>
         {
+            // Annuaire complet : sans lui, aucune signature reçue ne peut être vérifiée.
+            var directoryNote = string.Empty;
+            if (MqttCoopClient.FetchDirectory(
+                    config, business.Id, baseDir, out var directory, out var directoryError)
+                && directory is not null)
+            {
+                _directory = directory;
+                directory.Save(baseDir, out var saveError);
+                directoryNote = $"annuaire {directory.Count} clés"
+                    + (saveError is null ? string.Empty : $" ({saveError})");
+            }
+            else if (!string.IsNullOrWhiteSpace(directoryError))
+            {
+                directoryNote = $"annuaire indisponible ({directoryError})";
+            }
+
             MqttCoopClient.Register(config, business, baseDir, out var error, out var warning);
 
             if (error is null)
             {
                 // register ne change pas l'état : setStatus l'annonce à la coopérative.
-                MqttCoopClient.SetStatus(config, business.Id, isOpen, out error);
+                MqttCoopClient.SetStatus(config, business.Id, isOpen, baseDir, out error);
             }
 
-            var note = warning is null ? string.Empty : $" ({warning})";
+            var notes = new List<string>();
+            if (warning is not null)
+            {
+                notes.Add(warning);
+            }
+
+            if (directoryNote.Length > 0)
+            {
+                notes.Add(directoryNote);
+            }
+
+            var note = notes.Count == 0 ? string.Empty : $" ({string.Join(" · ", notes)})";
             var message = error is null
                 ? $"SERV-Coop : {business.Id} enregistré{note} sur {config.Topic}."
-                : $"SERV-Coop : {error}";
+                : $"SERV-Coop : {error}{note}";
 
             Dispatcher.UIThread.Post(() => ShowStatus(message, 8000));
         });
@@ -893,6 +968,12 @@ public partial class MainWindow : Window
         _filePath = filePath;
         _baseDir = BusinessStore.DirectoryOf(filePath);
         _warnings = new List<string>(result.Warnings);
+
+        var cachedDirectory = CoopDirectory.Load(_baseDir);
+        if (!cachedDirectory.IsEmpty)
+        {
+            _directory = cachedDirectory;
+        }
 
         if (_mqttUnixTime is null && TimeStore.Read(_filePath) is null)
         {

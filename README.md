@@ -62,8 +62,9 @@ dotnet/BackOffice.csproj     projet .NET (C# 12, net8.0) + paquets Avalonia
 dotnet/Program.cs            point d'entrée + modes --dump / --publish
 dotnet/App.axaml(.cs)        application Avalonia (thème sombre)
 dotnet/src/Model/            BusinessProfile, Product, OpeningHours, Validation
-dotnet/src/Io/               BusinessStore (JSON), ImageLoader (chemins + base64), EnvFile (.env)
-dotnet/src/Mqtt/             MqttPublisher / MqttTimeSubscriber / MqttLogPublisher (MQTT 3.1.1 QoS 0)
+dotnet/src/Io/               BusinessStore (JSON), ImageLoader, EnvFile (.env), BpKey (paire RSA)
+dotnet/src/Mqtt/             MQTT 3.1.1 QoS 0 : MqttPublisher, MqttTimeSubscriber, MqttLogPublisher,
+                             MqttCoopClient, Envelope (v2 signée), CoopDirectory (annuaire)
 dotnet/src/Cli/              CliCommands (--dump / --publish)
 dotnet/src/Ui/               MainWindow (XAML + code), Dialogues, lignes de liste
 data/                        business.json (COM-0112) + exemple-business-externe.json + time.json (heure)
@@ -134,18 +135,21 @@ Exemple de message MQTT, contrat `time` :
 
 ```json
 {
-    "v": 1,
+    "v": 2,
     "id": "3f6c2a9e-8b41-4d7a-9c5e-1a2b3c4d5e6f",
     "from": "SERV-time",
     "to": "*",
     "ts": "2026-11-09T09:56:09Z",
     "type": "time",
-    "payload": { "timestamp": 1794218169 }
+    "payload": { "timestamp": 1794218169 },
+    "sig": "base64…"
 }
 ```
 
+- Le message est **vérifié avant lecture** : enveloppe non v2, `from` absent de l'annuaire de la
+  coopérative ou signature invalide ⇒ l'heure est ignorée et le motif s'affiche dans la barre d'état.
 - L'heure affichée est **`payload.timestamp`** (secondes Unix) ; `ts` n'est que l'horodatage d'émission de l'enveloppe et n'est pas utilisé.
-- `v` doit valoir `1` et `type` doit valoir `time` : une enveloppe de log (`type: "log"`) est ignorée.
+- `v` doit valoir `2` et `type` doit valoir `time` : une enveloppe de log (`type: "log"`) est ignorée.
 - Un ancien message plat (`{ "UnixTimeStamp": … }`, nombre ou chaîne nus) est ignoré.
 
 - L'interface l'affiche en heure locale `HH:mm:ss` dans la barre du haut, avec le timestamp brut, et **relit le fichier chaque seconde**.
@@ -249,20 +253,24 @@ Le bouton *Publier (MQTT)* est désactivé tant que `BACKOFFICE_MQTT_TOPIC` n'es
 ### Logs ouvert / fermé
 
 À chaque **transition** du badge (fermée → ouverte ou l'inverse), l'application publie
-une enveloppe UMDD de type `log` sur `BACKOFFICE_MQTT_LOG_TOPIC` (défaut `umddcmid3b/log`),
+une enveloppe UMDD v2 signée de type `log` sur `BACKOFFICE_MQTT_LOG_TOPIC` (défaut `umddcmid3b/log`),
 archivée par SERV-Log :
 
 ```json
 {
-    "v": 1,
+    "v": 2,
     "id": "3f6c2a9e-8b41-4d7a-9c5e-1a2b3c4d5e6f",
     "from": "COM-0112",
     "to": "*",
     "ts": "2026-11-23T09:14:02Z",
     "type": "log",
-    "payload": { "level": "info", "text": "ma boutique est ouverte" }
+    "payload": { "level": "info", "text": "ma boutique est ouverte" },
+    "sig": "base64…"
 }
 ```
+
+Sans clé privée, le log n'est pas publié : un log non signé serait de toute façon marqué
+`uncertified origin` par SERV-Log.
 
 - Le texte est `ma boutique est ouverte` ou `ma boutique est fermée` ; `from` reprend
   l'ID du commerce (`COM-XXXX`).
@@ -281,7 +289,7 @@ idempotent, la coopérative reçoit ainsi la version à jour du nom, du logo et 
 
 ```json
 {
-    "v": 1,
+    "v": 2,
     "id": "3f6c2a9e-8b41-4d7a-9c5e-1a2b3c4d5e6f",
     "from": "COM-0042",
     "to": "SERV-coop",
@@ -304,10 +312,14 @@ idempotent, la coopérative reçoit ainsi la version à jour du nom, du logo et 
                 }
             }
         }
-    }
+    },
+    "sig": "base64…"
 }
 ```
 
+- L'enveloppe est **signée** par la clé privée de la BP. Le `register` est l'unique
+  exception tolérée : la coopérative ne connaît pas encore la clé, elle enregistre
+  l'acteur en **TBC** et attend une confirmation humaine.
 - Les images `Logo` et `Picture` sont **toujours embarquées** en data URI base64, le prix
   `Price` est en **centimes** : SERV-Coop reçoit une BP autonome, conforme au schéma `bp`.
 - Une image introuvable est remplacée par un PNG neutre (`data:image/png;base64,…`, fond
@@ -330,6 +342,87 @@ idempotent, la coopérative reçoit ainsi la version à jour du nom, du logo et 
   changer son état : elle reste **fermée** jusqu'au premier `setStatus`.
 - L'envoi est silencieux (barre d'état) et n'a lieu que si le broker est configuré ; une
   BP invalide (ID, nom, spécialité, image ou clé) est refusée avant l'envoi, avec le motif.
+
+### Signature des enveloppes (v2) et annuaire
+
+Toutes les enveloppes émises par la BP (`log`, `register`, `setStatus`) sont en **v2** et
+signées RSA 2048 / SHA-256 (PKCS#1 v1.5) avec la clé privée de la BP ; la signature voyage
+dans `sig` (base64). Le contenu signé est un texte canonique, sinon deux sérialisations
+différentes du même JSON produiraient deux signatures incompatibles :
+
+```
+UMDD-ENVELOPE
+2
+<id>
+<from>
+<to>
+<ts>
+<type>
+<payload JSON canonique>
+```
+
+Le payload canonique est un JSON compact à **clés triées** (ordre ordinal) et nombres
+normalisés (`24.50` → `24.5`) : la vérification ne dépend donc pas de l'ordre des champs
+reçus. Les champs d'enveloppe ne peuvent pas contenir de saut de ligne (ambiguïté de
+signature).
+
+En réception, `MqttTimeSubscriber` ne transmet une enveloppe à l'horloge que si
+`Envelope.TryVerify` a validé la signature avec la clé publique de l'émetteur, trouvée dans
+l'annuaire. **Une enveloppe v1 (non signée) est ignorée**, de même qu'un émetteur inconnu ou
+une signature invalide ; le motif s'affiche dans la barre d'état (une fois par 30 s).
+
+#### Clés
+
+| Variable | Défaut | Rôle |
+| -------------------------------------------- | ---------------------------- | -------------------------------------- |
+| `BACKOFFICE_BP_PRIVATE_KEY` / `…_PRIVATE_KEY_FILE` | `data/bp-private-key.pem` | clé privée qui signe (jamais publiée) |
+| `BACKOFFICE_BP_PUBLIC_KEY` / `…_PUBLIC_KEY_FILE` | `data/bp-public-key.pem` | clé publique envoyée dans le `register` |
+
+Au premier démarrage sans clé, une paire RSA 2048 est créée et écrite. Une clé publique
+seule est refusée : sans clé privée, la BP ne pourrait plus signer. Les deux fichiers sont
+ignorés par Git (`data/bp-*.pem`).
+
+#### Annuaire (`directory` / `directoryReply`)
+
+Au démarrage (et après chaque enregistrement), la BP demande l'annuaire complet :
+
+```json
+{
+    "v": 2, "id": "…", "from": "COM-0042", "to": "SERV-coop",
+    "ts": "2026-12-07T10:00:00Z", "type": "command",
+    "payload": { "command": "directory", "status": "pending", "args": {} },
+    "sig": "…"
+}
+```
+
+SERV-Coop répond sur le même topic :
+
+```json
+{
+    "v": 2, "id": "…", "from": "SERV-coop", "to": "COM-0042",
+    "ts": "2026-12-07T10:00:01Z", "type": "command",
+    "payload": {
+        "command": "directoryReply", "ref": "<id de la requête>", "status": "ok",
+        "args": { "actors": [
+            { "id": "SERV-time", "publicKey": "-----BEGIN PUBLIC KEY-----…", "status": "confirmed" }
+        ] }
+    },
+    "sig": "…"
+}
+```
+
+- Seuls les acteurs **confirmés** sont retenus : `tbc`, `pending`, `unconfirmed`, `rejected`
+  et `refused` sont ignorés ; une clé non PEM est écartée.
+- L'annuaire est mémorisé dans `coop-directory.json` (surcharge
+  `BACKOFFICE_COOP_DIRECTORY_FILE`, défaut à côté du business) : il reste utilisable quand
+  la coopérative est injoignable.
+- La première réponse n'est pas vérifiable (la clé de `SERV-coop` vient de l'annuaire
+  lui-même) : confiance au premier usage. Les réponses suivantes sont vérifiées dès que la
+  clé de `SERV-coop` est connue.
+- Sans annuaire, les messages d'heure sont refusés : l'horloge retombe sur `time.json`.
+
+La publication brute du business (`--publish`, bouton *Publier (MQTT)*) n'est pas une
+enveloppe : elle reste un JSON de BP non signé, hors de ce contrat.
 
 ## Référence commune des modèles (TODO d'équipe)
 
